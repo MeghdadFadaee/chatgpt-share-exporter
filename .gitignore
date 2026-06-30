@@ -26,5 +26,8 @@ dist/
 
 # Generated exports and local scratch files
 exports/
+screenshots/
+pdf_exports/
+output/pdf/
 *.html
 *.log
