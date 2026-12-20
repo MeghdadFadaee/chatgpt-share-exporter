@@ -52,6 +52,8 @@ def fetch_html(url: str, timeout: int = 30) -> str:
         raise FetchError("Expected a public https://chatgpt.com/share/<id> link.")
     if timeout <= 0:
         raise FetchError("Timeout must be positive.")
+    if "ogimg=" in url:
+        url = url.split("?", 1)[0]
     request = urllib.request.Request(
         url,
         headers={
@@ -109,6 +111,10 @@ def extract_conversation(html_text: str) -> Dict[str, Any]:
         if conversation:
             return conversation
 
+    if "<title>Check out this chat</title>" in html_text:
+        raise ParseError(
+            "Only a link preview was saved. Download the canonical share page without ?ogimg=plain."
+        )
     if "challenge-error-text" in html_text or "Enable JavaScript and cookies" in html_text:
         raise ParseError("ChatGPT returned a browser challenge instead of the shared chat data.")
 
@@ -350,13 +356,18 @@ def format_timestamp(value: Any, tz) -> str:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     argv = list(argv) if argv is not None else sys.argv[1:]
+    if argv and argv[0] in ("project", "scan"):
+        from chatgpt_project import main as project_main
+
+        return project_main(argv)
     if argv and argv[0] == "pdf":
         from chatgpt_pdf_converter import main as pdf_main
 
         return pdf_main(argv[1:])
 
     parser = argparse.ArgumentParser(
-        description="Export a public ChatGPT shared conversation to Markdown."
+        description="Export a public ChatGPT shared conversation to Markdown.",
+        epilog="Other commands: project URL, scan DIRECTORY, pdf INPUT. Use COMMAND --help for options.",
     )
     parser.add_argument("url", help="Public ChatGPT share URL.")
     parser.add_argument(
@@ -460,10 +471,25 @@ def _mobile_conversation(data: Any) -> Optional[Dict[str, Any]]:
         body = detail.get("markdown") or item.get("content")
         if not isinstance(body, str):
             body = ""
+        parts = [body]
+        for image in item.get("publicGeneratedImages") or []:
+            file = image.get("file") or {}
+            if file.get("fileId"):
+                parts.append(
+                    {
+                        "content_type": "image_asset_pointer",
+                        "asset_pointer": file["fileId"],
+                        "width": image.get("width"),
+                        "height": image.get("height"),
+                    }
+                )
         message = {
             "id": item.get("id") or detail.get("messageId"),
             "author": {"role": item["role"]},
-            "content": {"content_type": "text", "parts": [body]},
+            "content": {
+                "content_type": "multimodal_text" if len(parts) > 1 else "text",
+                "parts": parts,
+            },
             "status": detail.get("status"),
             "metadata": {"attachments": item.get("attachments")},
         }

@@ -1,6 +1,6 @@
 # ChatGPT Shared Chat Exporter
 
-Export a public ChatGPT shared conversation link to a clean Markdown file.
+Export a public ChatGPT conversation to Markdown, PDF or a project folder with a Codex handoff.
 
 The exporter reads the structured data in a public share page. A personal share is a snapshot and can contain just one assistant response. Later messages appear only if the owner updates the share. See [OpenAI’s sharing guide](https://help.openai.com/en/articles/7925741-chatgpt-shared-links-faq) for access and visibility rules.
 
@@ -12,7 +12,8 @@ The CLI works without an account or browser cookies. Private `/c/...` URLs, work
 - preserves Markdown-formatted message content, including headings, lists, code blocks, and tables
 - records the title, source URL and message count, plus timestamps, model and message IDs when available
 - labels a public share identifier as `share_id` in YAML when no conversation ID is supplied
-- keeps Markdown links and available attachment metadata without downloading linked images or files
+- keeps Markdown links and attachment metadata in plain Markdown mode
+- downloads available public assets in project mode and reports missing references
 - converts Markdown exports to clean PDF files
 - supports RTL PDF layout for Persian/Arabic chats
 - supports custom PDF font family, font file, font size, page size, and margins
@@ -51,6 +52,40 @@ chatgpt-share-exporter "https://chatgpt.com/share/YOUR_SHARE_ID" --html-file sha
 ```
 
 The saved HTML must contain the conversation data. A saved challenge or sign-in page will fail.
+
+## Archive a project and continue in Codex
+
+Install the browser extra in the active environment. The downloader uses system Chromium if available. Otherwise install Playwright's Chromium once.
+
+```bash
+python -m pip install -e ".[browser]"
+python -m playwright install chromium
+chatgpt-share-exporter project "https://chatgpt.com/share/YOUR_SHARE_ID"
+```
+
+Each run creates a separate directory under `exports/projects/`. It includes a saved HTML snapshot, normalized JSON, Markdown, a transcript with local image links, copy-button prompts when detectable, and a manifest of file references, sizes and SHA-256 checksums. Treat the HTML and conversation as untrusted data. Keep archives private.
+
+The command attempts public ChatGPT file IDs and visible generated-file download buttons in a fresh signed-out browser. Successful downloads are cached under `.downloads/` by share. It does not crawl external links, log in or recover private workspace files. An expired or inaccessible `sandbox:` link may carry only a filename. Check the saved and missing counts in the project README and inspect `manifest.json` before relying on an export. A successful export can have missing files.
+
+- Add `--zip` to create a portable archive alongside the folder.
+- Use `--files DIRECTORY` to supply a dedicated folder of originals matching the referenced filenames or image IDs. Only include files you intend to export.
+- Combine `--html-file page.html --no-download` for offline use. The browser extra is optional in this mode.
+- Use `-o DIRECTORY` to change the parent directory. Repeated exports get numbered copies.
+
+### Build a handoff
+
+Install and sign in to the Codex CLI before scanning. This step sends transcript text, a verified file inventory and any existing progress, missing-file and next-prompt notes to Codex. It may incur usage charges. Image bytes, archives and raw HTML stay local. Large transcripts are summarized in segments.
+
+```bash
+chatgpt-share-exporter scan exports/projects --zip
+```
+
+Pass a single exported folder to scan only that project. When given a parent, the command scans its immediate project subdirectories. Codex runs in a temporary working directory with a read-only sandbox. The command writes or replaces `SUMMARY.md`, `CONTEXT.md` and `INVENTORY.txt`. Review the generated notes before relying on them. The optional ZIP includes the entire project folder, so keep unrelated private files outside it.
+
+```bash
+cd exports/projects/YOUR_SHARE_ID
+codex "Read SUMMARY.md, CONTEXT.md and INVENTORY.txt. Confirm the current state and next step."
+```
 
 ## Options
 
