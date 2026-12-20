@@ -17,6 +17,42 @@ from chatgpt_pdf_converter import (
 
 
 class PdfConverterTests(unittest.TestCase):
+    def test_long_code_block_spans_pages(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "code.md"
+            path.write_text("```python\n" + "print(42)\n" * 180 + "```", encoding="utf-8")
+            output = convert_markdown_file(path, PdfOptions(output_dir=path.parent, font_family="Helvetica"))
+            self.assertTrue(output.read_bytes().startswith(b"%PDF-"))
+
+    def test_direction_ignores_export_metadata(self):
+        text = """---
+exporter: chatgpt-share-exporter
+---
+# سلام
+
+## 1. User
+
+| Field | Value |
+|---|---|
+| Message ID | abcdefghijklmnopqrstuvwxyz |
+| Content type | text |
+
+سلام
+"""
+        self.assertEqual(detect_direction(text), "rtl")
+
+    def test_prefers_regular_font_weight(self):
+        from unittest.mock import patch
+        from chatgpt_pdf_converter import find_font_file
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(Path, "cwd", return_value=Path(tmpdir)):
+            fonts = Path(tmpdir) / "fonts"
+            fonts.mkdir()
+            (fonts / "Demo-Black.ttf").touch()
+            regular = fonts / "Demo-Regular.ttf"
+            regular.touch()
+            self.assertEqual(find_font_file("Demo"), regular)
+
     def test_detects_rtl_text(self):
         self.assertEqual(detect_direction("سلام این یک متن فارسی است"), "rtl")
         self.assertEqual(detect_direction("This is an English export."), "ltr")

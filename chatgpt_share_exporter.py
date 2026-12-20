@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import html
 import json
 import re
 import sys
@@ -23,11 +22,13 @@ STREAM_ENQUEUE_RE = re.compile(
     r"streamController\.enqueue\((\"(?:\\.|[^\"\\])*\")\)",
     re.DOTALL,
 )
-NEXT_DATA_RE = re.compile(
-    r"<script[^>]+id=[\"']__NEXT_DATA__[\"'][^>]*>(.*?)</script>",
+DATA_SCRIPT_RE = re.compile(
+    r"<script[^>]+id=[\"'](__WEB_MOBILE_DATA__|__NEXT_DATA__)[\"'][^>]*>(.*?)</script>",
     re.DOTALL | re.IGNORECASE,
 )
-SHARE_ID_RE = re.compile(r"/share/([^/?#]+)")
+SHARE_ID_RE = re.compile(
+    r"https://(?:chatgpt\.com|chat\.openai\.com)/share/([a-z0-9_-]+)/?(?:[?#].*)?", re.I
+)
 MARKDOWN_FENCE_RE = re.compile(r"```+")
 
 
@@ -52,6 +53,10 @@ class ExportResult:
 
 
 def fetch_html(url: str, timeout: int = 30) -> str:
+    if not extract_share_id(url):
+        raise FetchError("Expected a public https://chatgpt.com/share/<id> link.")
+    if timeout <= 0:
+        raise FetchError("Timeout must be positive.")
     request = urllib.request.Request(
         url,
         headers={
@@ -70,6 +75,11 @@ def fetch_html(url: str, timeout: int = 30) -> str:
             encoding = response.headers.get_content_charset() or "utf-8"
             return body.decode(encoding, errors="replace")
     except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403, 404, 410):
+            raise FetchError(
+                f"HTTP {exc.code}. The share may be unavailable, restricted, or blocked. "
+                "If the public page opens in your browser, try --html-file with its saved source."
+            ) from exc
         raise FetchError(f"HTTP {exc.code} while downloading {url}") from exc
     except urllib.error.URLError as exc:
         raise FetchError(f"Could not download {url}: {exc.reason}") from exc
@@ -78,22 +88,29 @@ def fetch_html(url: str, timeout: int = 30) -> str:
 
 
 def extract_conversation(html_text: str) -> Dict[str, Any]:
-    for stream_payload in _extract_react_router_streams(html_text):
-        if not stream_payload.lstrip().startswith("["):
-            continue
-
+    for match in DATA_SCRIPT_RE.finditer(html_text):
         try:
-            decoded = decode_react_router_payload(stream_payload)
-        except (json.JSONDecodeError, TypeError, IndexError):
+            # Script elements contain raw JSON. HTML entity decoding corrupts literal text.
+            data = json.loads(match.group(2))
+        except json.JSONDecodeError:
             continue
-
-        conversation = _find_conversation_dict(decoded)
+        if match.group(1).upper() == "__WEB_MOBILE_DATA__":
+            conversation = _mobile_conversation(data)
+        else:
+            conversation = _find_conversation_dict(data)
         if conversation:
             return conversation
 
-    next_data = _extract_next_data(html_text)
-    if next_data is not None:
-        conversation = _find_conversation_dict(next_data)
+    # A single JSON record can span several enqueue calls.
+    stream = "".join(_extract_react_router_streams(html_text))
+    for record in stream.split("\n"):
+        if not record.lstrip().startswith("["):
+            continue
+        try:
+            decoded = decode_react_router_payload(record)
+        except (ParseError, json.JSONDecodeError, TypeError, IndexError):
+            continue
+        conversation = _find_conversation_dict(decoded)
         if conversation:
             return conversation
 
@@ -124,12 +141,9 @@ def render_markdown(
 ) -> Tuple[str, int]:
     tz = resolve_timezone(timezone_name)
     title = str(conversation.get("title") or "ChatGPT Shared Chat")
-    conversation_id = str(
-        conversation.get("conversation_id")
-        or conversation.get("id")
-        or extract_share_id(source_url)
-        or ""
-    )
+    conversation_id = _export_id(conversation, source_url)
+    has_conversation_id = bool(conversation.get("conversation_id") or conversation.get("id"))
+    id_field = "conversation_id" if has_conversation_id else "share_id"
     nodes = list(iter_conversation_nodes(conversation, all_nodes=all_nodes))
     messages = [
         (node, node.get("message"))
@@ -139,11 +153,14 @@ def render_markdown(
         and _should_export_message(node.get("message"), include_hidden=include_hidden)
     ]
 
+    if not messages:
+        raise ParseError("No exportable messages found in this shared page.")
+
     frontmatter = [
         "---",
         f"title: {_yaml_string(title)}",
         f"source_url: {_yaml_string(source_url)}",
-        f"conversation_id: {_yaml_string(conversation_id)}",
+        f"{id_field}: {_yaml_string(conversation_id)}",
         f"created_at: {_yaml_string(format_timestamp(conversation.get('create_time'), tz))}",
         f"updated_at: {_yaml_string(format_timestamp(conversation.get('update_time'), tz))}",
         f"default_model_slug: {_yaml_string(conversation.get('default_model_slug'))}",
@@ -162,11 +179,11 @@ def render_markdown(
         _render_table(
             [
                 ("Source", source_url),
-                ("Conversation ID", conversation_id),
+                ("Conversation ID" if has_conversation_id else "Share ID", conversation_id),
                 ("Created", format_timestamp(conversation.get("create_time"), tz)),
                 ("Updated", format_timestamp(conversation.get("update_time"), tz)),
                 ("Default model", conversation.get("default_model_slug")),
-                ("Visible messages exported", len(messages)),
+                ("Messages exported", len(messages)),
             ]
         )
     )
@@ -200,19 +217,24 @@ def iter_conversation_nodes(
     all_nodes: bool = False,
 ) -> Iterable[Mapping[str, Any]]:
     mapping = conversation.get("mapping")
-    if all_nodes and isinstance(mapping, Mapping):
+    if all_nodes and isinstance(mapping, Mapping) and mapping:
         nodes = [node for node in mapping.values() if isinstance(node, Mapping)]
         return sorted(nodes, key=_node_sort_key)
 
     linear = conversation.get("linear_conversation")
-    if isinstance(linear, Sequence) and not isinstance(linear, (str, bytes)):
+    if isinstance(linear, list) and linear:
         return [node for node in linear if isinstance(node, Mapping)]
 
     if isinstance(mapping, Mapping):
-        path = _path_from_mapping(mapping, conversation.get("current_node"))
-        if path:
-            return path
-        return [node for node in mapping.values() if isinstance(node, Mapping)]
+        current = conversation.get("current_node")
+        if not current and mapping:
+            parents = {node.get("parent") for node in mapping.values() if isinstance(node, Mapping)}
+            leaves = set(mapping) - parents
+            if len(leaves) == 1:
+                current = leaves.pop()
+        if current not in mapping:
+            raise ParseError("Cannot identify the selected reply. Use --all-nodes for every branch.")
+        return _path_from_mapping(mapping, current)
 
     return []
 
@@ -225,7 +247,7 @@ def render_message_body(message: Mapping[str, Any]) -> str:
     parts = content.get("parts")
     if not isinstance(parts, Sequence) or isinstance(parts, (str, bytes)):
         fallback = content.get("text") or content.get("result")
-        return str(fallback).rstrip() if fallback else ""
+        parts = [str(fallback)] if fallback else []
 
     text_sections: List[str] = []
     image_parts: List[Mapping[str, Any]] = []
@@ -272,12 +294,7 @@ def export_share(
     )
 
     title = str(conversation.get("title") or "ChatGPT Shared Chat")
-    conversation_id = str(
-        conversation.get("conversation_id")
-        or conversation.get("id")
-        or extract_share_id(url)
-        or ""
-    )
+    conversation_id = _export_id(conversation, url)
 
     if stdout:
         sys.stdout.write(markdown)
@@ -292,8 +309,18 @@ def export_share(
     return ExportResult(target, title, conversation_id, message_count)
 
 
+def _export_id(conversation: Mapping[str, Any], source_url: str) -> str:
+    return str(
+        conversation.get("conversation_id")
+        or conversation.get("id")
+        or conversation.get("share_id")
+        or extract_share_id(source_url)
+        or ""
+    )
+
+
 def extract_share_id(url: str) -> Optional[str]:
-    match = SHARE_ID_RE.search(url)
+    match = SHARE_ID_RE.fullmatch(url)
     return match.group(1) if match else None
 
 
@@ -317,9 +344,12 @@ def format_timestamp(value: Any, tz) -> str:
         numeric = float(value)
     except (TypeError, ValueError):
         return str(value)
-    return datetime.fromtimestamp(numeric, timezone.utc).astimezone(tz).isoformat(
-        timespec="seconds"
-    )
+    try:
+        return datetime.fromtimestamp(numeric, timezone.utc).astimezone(tz).isoformat(
+            timespec="seconds"
+        )
+    except (ValueError, OverflowError, OSError):
+        return str(value)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -390,7 +420,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             html_file=args.html_file,
             stdout=args.stdout,
         )
-    except ExportError as exc:
+    except (ExportError, OSError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
@@ -411,15 +441,50 @@ def _extract_react_router_streams(html_text: str) -> Iterable[str]:
             continue
 
 
-def _extract_next_data(html_text: str) -> Optional[Any]:
-    match = NEXT_DATA_RE.search(html_text)
-    if not match:
+def _mobile_conversation(data: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(data, dict):
         return None
-    raw = html.unescape(match.group(1))
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
+    conversation = data.get("conversation") or data.get("conversationState")
+    if not isinstance(conversation, dict):
         return None
+    shared = conversation.get("sharedContent") or {}
+    if not isinstance(shared, dict):
+        return None
+    source = conversation.get("sharedSource") or shared.get("source")
+    messages = conversation.get("messages")
+    if not isinstance(source, dict) or not isinstance(messages, list) or not messages:
+        return None
+    if not source.get("id"):
+        return None
+
+    nodes = []
+    for item in messages:
+        if not isinstance(item, dict) or not item.get("role"):
+            continue
+        detail = item.get("source")
+        detail = detail if isinstance(detail, dict) else {}
+        # The source Markdown already contains rendered citations and image links.
+        body = detail.get("markdown") or item.get("content")
+        if not isinstance(body, str):
+            body = ""
+        message = {
+            "id": item.get("id") or detail.get("messageId"),
+            "author": {"role": item["role"]},
+            "content": {"content_type": "text", "parts": [body]},
+            "status": detail.get("status"),
+            "metadata": {"attachments": item.get("attachments")},
+        }
+        nodes.append({"id": message["id"], "message": message})
+
+    created = shared.get("originalCreatedAt")
+    if isinstance(created, (float, int)) and abs(created) >= 1e11:
+        created /= 1000
+    return {
+        "title": conversation.get("title") or shared.get("title"),
+        "share_id": source.get("id"),
+        "create_time": created,
+        "linear_conversation": nodes,
+    }
 
 
 def _decode_ref(ref: Any, table: Sequence[Any], seen: Set[int]) -> Any:
@@ -476,14 +541,11 @@ def _find_conversation_dict(value: Any, visited: Optional[Set[int]] = None) -> O
 
 def _looks_like_conversation(value: Mapping[str, Any]) -> bool:
     linear = value.get("linear_conversation")
-    return (
-        isinstance(value.get("mapping"), Mapping)
-        and (
-            isinstance(linear, Sequence)
-            and not isinstance(linear, (str, bytes))
-            or value.get("current_node") is not None
-            or value.get("conversation_id") is not None
-        )
+    if isinstance(linear, list) and any(isinstance(n, dict) and n.get("message") for n in linear):
+        return True
+    mapping = value.get("mapping")
+    return isinstance(mapping, dict) and any(
+        isinstance(node, dict) and node.get("message") for node in mapping.values()
     )
 
 
@@ -498,7 +560,9 @@ def _path_from_mapping(
     node_id = str(current_node)
     visited: Set[str] = set()
 
-    while node_id and node_id not in visited:
+    while node_id:
+        if node_id in visited:
+            raise ParseError("Cycle in the selected conversation path.")
         visited.add(node_id)
         node = mapping.get(node_id)
         if not isinstance(node, Mapping):
@@ -540,7 +604,14 @@ def _should_export_message(message: Any, include_hidden: bool) -> bool:
 
     content = message.get("content")
     content_type = content.get("content_type") if isinstance(content, Mapping) else None
-    if content_type in {"model_editable_context"}:
+    if role == "assistant" and (
+        message.get("recipient") not in (None, "", "all")
+        or message.get("channel") in ("analysis", "commentary")
+    ):
+        return False
+    if content_type in {
+        "model_editable_context", "user_editable_context", "thoughts", "reasoning_recap"
+    }:
         return False
 
     return bool(render_message_body(message).strip())
@@ -667,6 +738,8 @@ def _blank(value: Any) -> bool:
 
 
 def _table_cell(value: Any) -> str:
+    if value is None:
+        return ""
     if isinstance(value, bool):
         text = "yes" if value else "no"
     elif isinstance(value, (dict, list)):
@@ -690,7 +763,7 @@ def _safe_fence(text: str) -> str:
 
 
 def _file_id_from_asset_pointer(pointer: str) -> Optional[str]:
-    match = re.search(r"file_[A-Za-z0-9]+", pointer)
+    match = re.search(r"file[-_][A-Za-z0-9_-]+", pointer)
     return match.group(0) if match else None
 
 
@@ -725,8 +798,8 @@ def _yaml_string(value: Any) -> str:
 
 
 def _export_filename(title: str, conversation_id: str) -> str:
-    slug = _slugify(title) or "chatgpt-share"
-    suffix = conversation_id[:8] if conversation_id else datetime.now().strftime("%Y%m%d")
+    slug = _slugify(title)[:180] or "chatgpt-share"
+    suffix = _slugify(conversation_id)[:8] or datetime.now().strftime("%Y%m%d")
     return f"{slug}-{suffix}.md"
 
 

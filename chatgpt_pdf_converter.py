@@ -351,7 +351,7 @@ def blocks_to_flowables(
                 story.append(Spacer(1, styles["Body"].fontSize * 0.45))
         elif block_type == "code":
             code = str(block.get("text") or "")
-            story.append(code_block(code, styles["Code"]))
+            story.append(code_block(code, styles["Code"], available_width))
             story.append(Spacer(1, styles["Body"].fontSize * 0.65))
         elif block_type == "table":
             rows = block.get("rows") or []
@@ -716,9 +716,11 @@ def is_filename_like(value: str) -> bool:
     return bool(re.search(r"\b[\w.-]+\.[A-Za-z0-9]{2,5}\b", value))
 
 
-def code_block(code: str, style: ParagraphStyle) -> Table:
-    preformatted = Preformatted(code or " ", style, maxLineLength=95)
-    table = Table([[preformatted]], colWidths=["*"], hAlign="LEFT")
+def code_block(code: str, style: ParagraphStyle, available_width: float) -> Table:
+    char_width = pdfmetrics.stringWidth("M", style.fontName, style.fontSize)
+    columns = max(1, int((available_width - 28) / char_width))
+    preformatted = Preformatted(code or " ", style, maxLineLength=columns)
+    table = Table([[preformatted]], colWidths=["*"], hAlign="LEFT", splitInRow=1)
     table.setStyle(
         TableStyle(
             [
@@ -928,6 +930,12 @@ def title_from_markdown(markdown_text: str) -> str:
 
 
 def detect_direction(text: str) -> str:
+    if "exporter: chatgpt-share-exporter" in text:
+        # Metadata can contain more English characters than a short Persian exchange.
+        text = re.sub(
+            r"^\| Field \| Value \|\n(?:\|[^\n]*\|\n)+", "", strip_frontmatter(text), flags=re.M
+        )
+        text = re.sub(r"^## \d+\. (?:Assistant|User).*?$", "", text, flags=re.M)
     letters = [char for char in text if char.isalpha()]
     if not letters:
         return "ltr"
@@ -982,9 +990,14 @@ def find_font_file(font_family: str) -> Optional[Path]:
     for root in search_roots:
         if not root.exists():
             continue
-        for candidate in root.rglob("*"):
-            if candidate.suffix.lower() in FONT_EXTENSIONS and normalized_family in normalize_font_name(candidate.stem):
-                return candidate
+        candidates = [
+            path for path in root.rglob("*")
+            if path.suffix.lower() in FONT_EXTENSIONS
+            and normalized_family in normalize_font_name(path.stem)
+        ]
+        if candidates:
+            preferred = {normalized_family, normalized_family + "regular"}
+            return min(candidates, key=lambda p: (normalize_font_name(p.stem) not in preferred, p))
     return None
 
 

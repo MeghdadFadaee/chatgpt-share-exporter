@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from chatgpt_share_exporter import extract_conversation, render_markdown
+from chatgpt_share_exporter import FetchError, ParseError, extract_conversation, fetch_html, render_markdown
 
 
 def compact_payload(root):
@@ -33,6 +33,73 @@ def page_with_payload(root):
 
 
 class ChatGPTShareExporterTests(unittest.TestCase):
+    def test_mobile_response_only_share(self):
+        data = {"conversation": {
+            "sharedSource": {"id": "public-id", "kind": "conversation"},
+            "sharedContent": {"originalCreatedAt": 1700000000123, "title": "سلام"},
+            "messages": [{
+                "role": "assistant", "id": "reply", "content": "fallback",
+                "source": {"status": "complete", "markdown": "سلام &amp; [source](https://example.org)"},
+                "renderedHtml": "<div>ignored</div>",
+            }],
+        }}
+        page = f'<script id="__WEB_MOBILE_DATA__" type="application/json">{json.dumps(data)}</script>'
+        markdown, count = render_markdown(extract_conversation(page), "", timezone_name="UTC")
+        self.assertEqual(count, 1)
+        self.assertIn('share_id: "public-id"', markdown)
+        self.assertIn("2023-11-14T22:13:20+00:00", markdown)
+        self.assertIn("سلام &amp; [source](https://example.org)", markdown)
+        self.assertNotIn("ignored", markdown)
+        self.assertNotIn("fallback", markdown)
+
+    def test_mobile_does_not_read_unshared_state(self):
+        data = {"conversation": {"messages": [{"role": "user", "content": "private"}]}}
+        with self.assertRaises(ParseError):
+            extract_conversation(f'<script id="__WEB_MOBILE_DATA__">{json.dumps(data)}</script>')
+
+    def test_next_data_linear_only_preserves_entities(self):
+        chat = sample_conversation()
+        del chat["mapping"]
+        chat["title"] = "Example &quot; &amp;"
+        page = f'<script id="__NEXT_DATA__">{json.dumps(chat)}</script>'
+        self.assertEqual(extract_conversation(page)["title"], chat["title"])
+
+    def test_stream_split_across_script_tags(self):
+        payload = json.dumps(compact_payload(sample_conversation()))
+        page = "".join(
+            f"<script>streamController.enqueue({json.dumps(chunk)})</script>"
+            for chunk in [payload[:100], payload[100:] + "\nP1:[1]\n"]
+        )
+        self.assertEqual(extract_conversation(page)["title"], "Demo Chat")
+
+    def test_ambiguous_branches_require_explicit_choice(self):
+        chat = sample_conversation()
+        nodes = chat.pop("linear_conversation")
+        chat["mapping"] = {n["id"]: n for n in nodes}
+        chat["mapping"]["other"] = dict(nodes[-1], id="other")
+        self.assertEqual(render_markdown(chat, "")[1], 2)
+        del chat["current_node"]
+        with self.assertRaisesRegex(ParseError, "all-nodes"):
+            render_markdown(chat, "")
+        self.assertEqual(render_markdown(chat, "", all_nodes=True)[1], 3)
+        del chat["mapping"]["other"]
+        self.assertEqual(render_markdown(chat, "")[1], 2)
+
+    def test_skips_internal_calls_and_empty_exports(self):
+        chat = sample_conversation()
+        nodes = chat["linear_conversation"]
+        nodes[-1]["message"]["recipient"] = "python"
+        self.assertEqual(render_markdown(chat, "", all_nodes=True)[1], 1)
+        nodes[1]["message"]["content"]["content_type"] = "user_editable_context"
+        with self.assertRaises(ParseError):
+            render_markdown(chat, "")
+        self.assertEqual(render_markdown(chat, "", include_hidden=True)[1], 3)
+
+    def test_rejects_non_share_downloads(self):
+        for url in ["file:///tmp/foo", "https://chatgpt.com/c/123", "https://example.com/share/x"]:
+            with self.assertRaises(FetchError):
+                fetch_html(url)
+
     def test_extracts_conversation_from_react_router_stream(self):
         root = {
             "loaderData": {
