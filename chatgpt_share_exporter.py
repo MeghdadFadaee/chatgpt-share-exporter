@@ -11,12 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
-
-try:
-    from zoneinfo import ZoneInfo
-except ImportError:  # pragma: no cover - Python 3.8 fallback.
-    ZoneInfo = None  # type: ignore
-
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 STREAM_ENQUEUE_RE = re.compile(
     r"streamController\.enqueue\((\"(?:\\.|[^\"\\])*\")\)",
@@ -115,9 +110,7 @@ def extract_conversation(html_text: str) -> Dict[str, Any]:
             return conversation
 
     if "challenge-error-text" in html_text or "Enable JavaScript and cookies" in html_text:
-        raise ParseError(
-            "ChatGPT returned a browser challenge instead of the shared chat data."
-        )
+        raise ParseError("ChatGPT returned a browser challenge instead of the shared chat data.")
 
     raise ParseError(
         "Could not find a shared ChatGPT conversation payload in the page. "
@@ -233,7 +226,9 @@ def iter_conversation_nodes(
             if len(leaves) == 1:
                 current = leaves.pop()
         if current not in mapping:
-            raise ParseError("Cannot identify the selected reply. Use --all-nodes for every branch.")
+            raise ParseError(
+                "Cannot identify the selected reply. Use --all-nodes for every branch."
+            )
         return _path_from_mapping(mapping, current)
 
     return []
@@ -283,6 +278,7 @@ def export_share(
     html_file: Optional[Path] = None,
     stdout: bool = False,
 ) -> ExportResult:
+    resolve_timezone(timezone_name)  # Reject invalid options before downloading a page.
     html_text = html_file.read_text(encoding="utf-8") if html_file else fetch_html(url, timeout)
     conversation = extract_conversation(html_text)
     markdown, message_count = render_markdown(
@@ -329,11 +325,9 @@ def resolve_timezone(timezone_name: str):
         return datetime.now().astimezone().tzinfo or timezone.utc
     if timezone_name.upper() == "UTC":
         return timezone.utc
-    if ZoneInfo is None:
-        raise ExportError("Named time zones require Python 3.9 or newer.")
     try:
         return ZoneInfo(timezone_name)
-    except Exception as exc:
+    except (ValueError, ZoneInfoNotFoundError) as exc:
         raise ExportError(f"Unknown timezone: {timezone_name}") from exc
 
 
@@ -345,8 +339,10 @@ def format_timestamp(value: Any, tz) -> str:
     except (TypeError, ValueError):
         return str(value)
     try:
-        return datetime.fromtimestamp(numeric, timezone.utc).astimezone(tz).isoformat(
-            timespec="seconds"
+        return (
+            datetime.fromtimestamp(numeric, timezone.utc)
+            .astimezone(tz)
+            .isoformat(timespec="seconds")
         )
     except (ValueError, OverflowError, OSError):
         return str(value)
@@ -426,10 +422,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if not args.stdout:
         assert result.path is not None
-        print(
-            f"Exported {result.message_count} messages from "
-            f"{result.title!r} to {result.path}"
-        )
+        print(f"Exported {result.message_count} messages from {result.title!r} to {result.path}")
     return 0
 
 
@@ -515,7 +508,9 @@ def _decode_value(value: Any, table: Sequence[Any], seen: Set[int]) -> Any:
     return value
 
 
-def _find_conversation_dict(value: Any, visited: Optional[Set[int]] = None) -> Optional[Dict[str, Any]]:
+def _find_conversation_dict(
+    value: Any, visited: Optional[Set[int]] = None
+) -> Optional[Dict[str, Any]]:
     if visited is None:
         visited = set()
 
@@ -610,7 +605,10 @@ def _should_export_message(message: Any, include_hidden: bool) -> bool:
     ):
         return False
     if content_type in {
-        "model_editable_context", "user_editable_context", "thoughts", "reasoning_recap"
+        "model_editable_context",
+        "user_editable_context",
+        "thoughts",
+        "reasoning_recap",
     }:
         return False
 
@@ -716,7 +714,12 @@ def _render_attachment_section(
     if not rows:
         return ""
 
-    rendered = ["**Attachments**", "", "| Name | Type | Size | Dimensions | Source |", "|---|---|---:|---|---|"]
+    rendered = [
+        "**Attachments**",
+        "",
+        "| Name | Type | Size | Dimensions | Source |",
+        "|---|---|---:|---|---|",
+    ]
     for row in rows:
         rendered.append("| " + " | ".join(_table_cell(value) for value in row) + " |")
     return "\n".join(rendered)

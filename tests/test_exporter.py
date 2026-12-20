@@ -1,7 +1,13 @@
 import json
 import unittest
 
-from chatgpt_share_exporter import FetchError, ParseError, extract_conversation, fetch_html, render_markdown
+from chatgpt_share_exporter import (
+    FetchError,
+    ParseError,
+    extract_conversation,
+    fetch_html,
+    render_markdown,
+)
 
 
 def compact_payload(root):
@@ -34,16 +40,27 @@ def page_with_payload(root):
 
 class ChatGPTShareExporterTests(unittest.TestCase):
     def test_mobile_response_only_share(self):
-        data = {"conversation": {
-            "sharedSource": {"id": "public-id", "kind": "conversation"},
-            "sharedContent": {"originalCreatedAt": 1700000000123, "title": "سلام"},
-            "messages": [{
-                "role": "assistant", "id": "reply", "content": "fallback",
-                "source": {"status": "complete", "markdown": "سلام &amp; [source](https://example.org)"},
-                "renderedHtml": "<div>ignored</div>",
-            }],
-        }}
-        page = f'<script id="__WEB_MOBILE_DATA__" type="application/json">{json.dumps(data)}</script>'
+        data = {
+            "conversation": {
+                "sharedSource": {"id": "public-id", "kind": "conversation"},
+                "sharedContent": {"originalCreatedAt": 1700000000123, "title": "سلام"},
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "id": "reply",
+                        "content": "fallback",
+                        "source": {
+                            "status": "complete",
+                            "markdown": "سلام &amp; [source](https://example.org)",
+                        },
+                        "renderedHtml": "<div>ignored</div>",
+                    }
+                ],
+            }
+        }
+        page = (
+            f'<script id="__WEB_MOBILE_DATA__" type="application/json">{json.dumps(data)}</script>'
+        )
         markdown, count = render_markdown(extract_conversation(page), "", timezone_name="UTC")
         self.assertEqual(count, 1)
         self.assertIn('share_id: "public-id"', markdown)

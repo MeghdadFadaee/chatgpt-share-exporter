@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import argparse
 import html
+import math
 import os
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 try:
     import arabic_reshaper
@@ -36,12 +37,8 @@ else:
 
 
 RTL_RE = re.compile(r"[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
-PROTECTED_LTR_RE = re.compile(
-    r"(https?://\S+|[A-Za-z0-9][A-Za-z0-9._:/?&=#%+\-@]*[A-Za-z0-9]?)"
-)
-INLINE_MARKUP_RE = re.compile(
-    r"`([^`]+)`|\*\*(.+?)\*\*|(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)"
-)
+PROTECTED_LTR_RE = re.compile(r"(https?://\S+|[A-Za-z0-9][A-Za-z0-9._:/?&=#%+\-@]*[A-Za-z0-9]?)")
+INLINE_MARKUP_RE = re.compile(r"`([^`]+)`|\*\*(.+?)\*\*|(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")
 FENCE_RE = re.compile(r"^(```+|~~~+)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 ORDERED_LIST_RE = re.compile(r"^\s*(\d+)[.)]\s+(.*)$")
@@ -109,6 +106,14 @@ def convert_markdown_file(markdown_path: Path, options: PdfOptions) -> Path:
     if markdown_path.suffix.lower() != ".md":
         raise PdfConversionError(f"Input file is not Markdown: {markdown_path}")
 
+    page_size = page_size_for_name(options.page_size)
+    if not math.isfinite(options.font_size) or options.font_size <= 0:
+        raise PdfConversionError("Font size must be a positive finite number.")
+    if not math.isfinite(options.margin_mm) or options.margin_mm < 0:
+        raise PdfConversionError("Page margin must be a non-negative finite number.")
+    if 2 * options.margin_mm * mm + 28 >= min(page_size):
+        raise PdfConversionError("Page margins leave no room for content.")
+
     text = markdown_path.read_text(encoding="utf-8")
     direction = detect_direction(text) if options.direction == "auto" else options.direction
     font_config = resolve_font(options.font_family, options.font_path)
@@ -125,7 +130,7 @@ def convert_markdown_file(markdown_path: Path, options: PdfOptions) -> Path:
         direction=direction,
         font_config=font_config,
         font_size=options.font_size,
-        page_size=page_size_for_name(options.page_size),
+        page_size=page_size,
         margin_mm=options.margin_mm,
     )
     return output_path
@@ -367,7 +372,9 @@ def blocks_to_flowables(
     return story
 
 
-def build_styles(font_config: FontConfig, font_size: float, direction: str) -> Mapping[str, ParagraphStyle]:
+def build_styles(
+    font_config: FontConfig, font_size: float, direction: str
+) -> Mapping[str, ParagraphStyle]:
     base = getSampleStyleSheet()
     alignment = TA_RIGHT if direction == "rtl" else TA_LEFT
     word_wrap = "RTL" if direction == "rtl" else None
@@ -640,7 +647,9 @@ def table_flowable(
     return table
 
 
-def content_aware_column_widths(rows: Sequence[Sequence[str]], available_width: float) -> List[float]:
+def content_aware_column_widths(
+    rows: Sequence[Sequence[str]], available_width: float
+) -> List[float]:
     column_count = max((len(row) for row in rows), default=0)
     if column_count == 0:
         return []
@@ -660,10 +669,7 @@ def content_aware_column_widths(rows: Sequence[Sequence[str]], available_width: 
     extra = available_width - minimum_sum
     flex_values = [max(score - minimum, 1.0) for score, minimum in zip(scores, minimums)]
     flex_sum = sum(flex_values)
-    return [
-        minimum + extra * (flex / flex_sum)
-        for minimum, flex in zip(minimums, flex_values)
-    ]
+    return [minimum + extra * (flex / flex_sum) for minimum, flex in zip(minimums, flex_values)]
 
 
 def minimum_column_width(cells: Sequence[str]) -> float:
@@ -751,12 +757,12 @@ def inline_markup(
 
     def code_replacement(match: re.Match[str]) -> str:
         placeholders.append(html.escape(match.group(1)))
-        return f"<font name=\"Courier\">@@CODE{len(placeholders) - 1}@@</font>"
+        return f'<font name="Courier">@@CODE{len(placeholders) - 1}@@</font>'
 
     escaped = html.escape(text)
     escaped = INLINE_CODE_RE.sub(code_replacement, text)
     escaped = html.escape(escaped, quote=False)
-    escaped = escaped.replace("&lt;font name=\"Courier\"&gt;", "<font name=\"Courier\">")
+    escaped = escaped.replace('&lt;font name="Courier"&gt;', '<font name="Courier">')
     escaped = escaped.replace("&lt;/font&gt;", "</font>")
     escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
     escaped = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<i>\1</i>", escaped)
@@ -952,19 +958,27 @@ def resolve_font(font_family: str, font_path: Optional[Path]) -> FontConfig:
         if not font_path.exists():
             raise PdfConversionError(f"Font path does not exist: {font_path}")
         body_font = register_font("BodyFont", font_path)
-        return FontConfig(body_font=body_font, bold_font=body_font, code_font="Courier", source_path=font_path)
+        return FontConfig(
+            body_font=body_font, bold_font=body_font, code_font="Courier", source_path=font_path
+        )
 
     if font_family in BUILTIN_FONTS:
-        return FontConfig(body_font=font_family, bold_font=font_family, code_font="Courier", source_path=None)
+        return FontConfig(
+            body_font=font_family, bold_font=font_family, code_font="Courier", source_path=None
+        )
 
     found = find_font_file(font_family) or first_existing_font(DEFAULT_FALLBACK_FONTS)
     if not found:
         if has_rtl(font_family):
             raise PdfConversionError("No TrueType font was found for RTL output. Use --font-path.")
-        return FontConfig(body_font="Helvetica", bold_font="Helvetica-Bold", code_font="Courier", source_path=None)
+        return FontConfig(
+            body_font="Helvetica", bold_font="Helvetica-Bold", code_font="Courier", source_path=None
+        )
 
     body_font = register_font("BodyFont", found)
-    return FontConfig(body_font=body_font, bold_font=body_font, code_font="Courier", source_path=found)
+    return FontConfig(
+        body_font=body_font, bold_font=body_font, code_font="Courier", source_path=found
+    )
 
 
 def register_font(name: str, path: Path) -> str:
@@ -991,7 +1005,8 @@ def find_font_file(font_family: str) -> Optional[Path]:
         if not root.exists():
             continue
         candidates = [
-            path for path in root.rglob("*")
+            path
+            for path in root.rglob("*")
             if path.suffix.lower() in FONT_EXTENSIONS
             and normalized_family in normalize_font_name(path.stem)
         ]
@@ -1059,7 +1074,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Convert ChatGPT Markdown exports to clean PDF files."
     )
-    parser.add_argument("inputs", nargs="+", type=Path, help="Markdown file(s) or export directory.")
+    parser.add_argument(
+        "inputs", nargs="+", type=Path, help="Markdown file(s) or export directory."
+    )
     parser.add_argument(
         "-o",
         "--output-dir",
@@ -1067,20 +1084,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=Path("pdf_exports"),
         help="Directory for generated PDFs. Default: pdf_exports",
     )
-    parser.add_argument(
+    directions = parser.add_mutually_exclusive_group()
+    directions.add_argument(
         "--direction",
         choices=["auto", "ltr", "rtl"],
         default="auto",
         help="Text direction. Default: auto",
     )
-    parser.add_argument(
+    directions.add_argument(
         "--rtl",
-        action="store_true",
+        dest="direction",
+        action="store_const",
+        const="rtl",
         help="Shortcut for --direction rtl.",
     )
-    parser.add_argument(
+    directions.add_argument(
         "--ltr",
-        action="store_true",
+        dest="direction",
+        action="store_const",
+        const="ltr",
         help="Shortcut for --direction ltr.",
     )
     parser.add_argument(
@@ -1123,15 +1145,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    direction = args.direction
-    if args.rtl:
-        direction = "rtl"
-    if args.ltr:
-        direction = "ltr"
-
     options = PdfOptions(
         output_dir=args.output_dir,
-        direction=direction,
+        direction=args.direction,
         font_family=args.font_family,
         font_path=args.font_path,
         font_size=args.font_size,
@@ -1143,7 +1159,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         outputs = convert_inputs(args.inputs, options)
-    except PdfConversionError as exc:
+    except (PdfConversionError, OSError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

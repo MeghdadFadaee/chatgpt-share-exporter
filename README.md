@@ -118,17 +118,17 @@ For best Persian output, install Vazirmatn locally or pass its font file with `-
 
 ## Development
 
-Run tests:
+From a virtual environment in the repository root, install the development tools and run the checks used by CI.
 
 ```bash
-python3 -m unittest discover -s tests
+python -m pip install -e ".[dev]"
+ruff check .
+ruff format --check .
+python -m unittest discover -s tests -v
+python -m build
 ```
 
-Run a syntax check:
-
-```bash
-python3 -m py_compile main.py chatgpt_share_exporter.py chatgpt_pdf_converter.py tests/test_exporter.py tests/test_pdf_converter.py
-```
+The build produces a source archive and wheel in `dist/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for testing and privacy guidelines.
 
 ## Notes
 

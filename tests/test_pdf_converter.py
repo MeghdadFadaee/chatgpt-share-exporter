@@ -21,7 +21,9 @@ class PdfConverterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "code.md"
             path.write_text("```python\n" + "print(42)\n" * 180 + "```", encoding="utf-8")
-            output = convert_markdown_file(path, PdfOptions(output_dir=path.parent, font_family="Helvetica"))
+            output = convert_markdown_file(
+                path, PdfOptions(output_dir=path.parent, font_family="Helvetica")
+            )
             self.assertTrue(output.read_bytes().startswith(b"%PDF-"))
 
     def test_direction_ignores_export_metadata(self):
@@ -43,9 +45,13 @@ exporter: chatgpt-share-exporter
 
     def test_prefers_regular_font_weight(self):
         from unittest.mock import patch
+
         from chatgpt_pdf_converter import find_font_file
 
-        with tempfile.TemporaryDirectory() as tmpdir, patch.object(Path, "cwd", return_value=Path(tmpdir)):
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(Path, "cwd", return_value=Path(tmpdir)),
+        ):
             fonts = Path(tmpdir) / "fonts"
             fonts.mkdir()
             (fonts / "Demo-Black.ttf").touch()
